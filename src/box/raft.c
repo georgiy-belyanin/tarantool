@@ -36,6 +36,7 @@
 #include "raft.h"
 #include "relay.h"
 #include "replication.h"
+#include "split_brain.h"
 #include "txn_limbo.h"
 #include "xrow.h"
 #include "errinj.h"
@@ -121,7 +122,9 @@ box_raft_request_to_msg(const struct raft_request *req, struct raft_msg *msg)
 static bool
 box_raft_has_healthy_quorum(void)
 {
-	return replicaset.healthy_count >= replicaset_healthy_quorum();
+	/* A leader would reuse the LSNs dropped by an unfinished repair. */
+	return !split_brain_is_pending() &&
+	       replicaset.healthy_count >= replicaset_healthy_quorum();
 }
 
 static void

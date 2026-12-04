@@ -47,6 +47,7 @@
 #include "recovery.h"
 #include "wal.h"
 #include "relay.h"
+#include "split_brain.h"
 #include "applier.h"
 #include <rmean.h>
 #include "main.h"
@@ -2619,6 +2620,66 @@ box_make_bootstrap_leader(bool graceful)
 		return box_make_bootstrap_leader_nongraceful();
 }
 
+int
+box_resolve_split_brain(const struct tt_uuid *leader_uuid)
+{
+	/* A rebootstrap may wait for a leader, so box isn't configured yet. */
+	if (!split_brain_is_pending() && box_check_configured() != 0)
+		return -1;
+	if (!split_brain_is_pending() && instance_id == REPLICA_ID_NIL) {
+		diag_set(ClientError, ER_UNSUPPORTED, "Anonymous replica",
+			 "box.ctl.resolve_split_brain()");
+		return -1;
+	}
+	if (!box_is_ro()) {
+		diag_set(ClientError, ER_UNSUPPORTED, "Writable instance",
+			 "box.ctl.resolve_split_brain()");
+		return -1;
+	}
+	/* No leader is left, so the instance itself becomes the history. */
+	if (split_brain_is_pending() &&
+	    tt_uuid_is_equal(leader_uuid, &INSTANCE_UUID)) {
+		if (!is_box_configured) {
+			diag_set(ClientError, ER_UNSUPPORTED,
+				 "Instance without data",
+				 "finishing its own repair");
+			return -1;
+		}
+		return applier_finish_repair();
+	}
+	struct replica *leader = replica_by_uuid(leader_uuid);
+	struct applier *applier = leader != NULL ? leader->applier : NULL;
+	bool is_split_brain = applier != NULL &&
+			      applier_is_split_brain(applier);
+	if (split_brain_is_pending() && applier != NULL && !is_split_brain) {
+		const struct ballot *ballot = &applier->ballot;
+		if (!ballot->is_booted || ballot->is_ro) {
+			diag_set(IllegalParams, "%s is not a writable leader",
+				 tt_uuid_str(leader_uuid));
+			return -1;
+		}
+		return split_brain_change_leader(&ballot->vclock);
+	}
+	if (!is_split_brain) {
+		diag_set(IllegalParams, "there is no split-brain with %s",
+			 tt_uuid_str(leader_uuid));
+		return -1;
+	}
+	/* Otherwise the peer may be the stale side. */
+	if (!applier->is_split_brain_by_promote) {
+		diag_set(IllegalParams, "the split-brain with %s isn't caused "
+			 "by its PROMOTE or DEMOTE", tt_uuid_str(leader_uuid));
+		return -1;
+	}
+	const struct vclock *vclock = &applier->master_vclock;
+	if (vclock_compare_ignore0(instance_vclock, vclock) <= 0) {
+		diag_set(IllegalParams, "%s has all the transactions of this "
+			 "instance", tt_uuid_str(leader_uuid));
+		return -1;
+	}
+	return split_brain_schedule_repair(vclock, &applier->split_brain_row);
+}
+
 void
 box_set_replication_sync_lag(void)
 {
@@ -2942,7 +3003,7 @@ box_check_waiting_for_own_rows_f(struct trigger *trigger, void *event)
 	auto &t = box_check_waiting_for_own_rows_trigger;
 	assert((struct trigger *)&t == trigger);
 	int64_t local_lsn = vclock_get(instance_vclock, instance_id);
-	if (local_lsn >= t.target_lsn) {
+	if (local_lsn >= t.target_lsn && !split_brain_is_pending()) {
 		box_set_waiting_for_own_rows(false);
 		trigger_clear(trigger);
 	}
@@ -2953,10 +3014,12 @@ void
 box_check_waiting_for_own_rows(void)
 {
 	auto &t = box_check_waiting_for_own_rows_trigger;
+	if (is_waiting_for_own_rows)
+		trigger_clear(&t.base);
 	t.target_lsn = replicaset_max_instance_lsn();
 	int64_t local_lsn = vclock_get(instance_vclock, instance_id);
 
-	if (local_lsn < t.target_lsn) {
+	if (local_lsn < t.target_lsn || split_brain_is_pending()) {
 		box_set_waiting_for_own_rows(true);
 		trigger_create(&t.base, box_check_waiting_for_own_rows_f,
 			       NULL, NULL);
@@ -3076,6 +3139,11 @@ box_check_promote(void) {
 	}
 	if (cfg_replication_anon) {
 		diag_set(ClientError, ER_UNSUPPORTED, "replication_anon=true",
+			 "manual elections");
+		return -1;
+	}
+	if (split_brain_is_pending()) {
+		diag_set(ClientError, ER_UNSUPPORTED, "Split-brain repair",
 			 "manual elections");
 		return -1;
 	}
@@ -5075,6 +5143,7 @@ box_process_subscribe(struct iostream *io, const struct xrow_header *header)
 		 tt_uuid_str(&req.instance_uuid), sio_socketname(io->fd));
 	say_info("remote vclock %s local vclock %s",
 		 vclock_to_string(&req.vclock), vclock_to_string(&rsp.vclock));
+	replica_on_split_brain_repaired(replica, &req.vclock);
 	uint64_t sent_raft_term = 0;
 	if (req.version_id >= version_id(2, 6, 0) && !req.is_anon) {
 		/*
@@ -5530,6 +5599,8 @@ bootstrap_from_master(struct replica *master)
 static void
 bootstrap(bool *is_bootstrap_leader)
 {
+	const struct tt_uuid *old_uuid = split_brain_rebootstrap_uuid();
+	bool is_rebootstrap = old_uuid != NULL;
 	struct tt_uuid instance_uuid;
 	if (box_check_instance_uuid(&instance_uuid) != 0)
 		diag_raise();
@@ -5537,10 +5608,13 @@ bootstrap(bool *is_bootstrap_leader)
 	assert(tt_uuid_is_nil(&INSTANCE_UUID));
 	if (!tt_uuid_is_nil(&instance_uuid))
 		INSTANCE_UUID = instance_uuid;
+	else if (is_rebootstrap)
+		INSTANCE_UUID = *old_uuid;
 	else
 		tt_uuid_create(&INSTANCE_UUID);
 
-	replicaset_state = REPLICASET_BOOTSTRAP;
+	replicaset_state = is_rebootstrap ? REPLICASET_JOIN :
+					    REPLICASET_BOOTSTRAP;
 	box_broadcast_id();
 	box_broadcast_ballot();
 	say_info("instance uuid %s", tt_uuid_str(&INSTANCE_UUID));
@@ -5577,8 +5651,21 @@ bootstrap(bool *is_bootstrap_leader)
 	bool say_once = false;
 
 	while (true) {
-		box_restart_replication();
-		master = replicaset_find_join_master();
+		/* A rebootstrap waits for the leader even if nobody is up. */
+		box_sync_replication(!is_rebootstrap, false, true);
+		if (is_rebootstrap) {
+			master = replicaset_find_rebootstrap_master();
+			if (master == NULL) {
+				if (!say_once)
+					split_brain_report_waiting();
+				say_once = true;
+				fiber_sleep(timeout);
+				fiber_testcancel();
+				continue;
+			}
+		} else {
+			master = replicaset_find_join_master();
+		}
 		bootstrap_leader_uuid = master == NULL ? INSTANCE_UUID :
 							 master->uuid;
 		box_broadcast_ballot();
@@ -5591,6 +5678,9 @@ bootstrap(bool *is_bootstrap_leader)
 		}
 		if (bootstrap_from_master(master)) {
 			if (check_global_ids_integrity() != 0)
+				diag_raise();
+			if (is_rebootstrap &&
+			    split_brain_on_rebootstrap() != 0)
 				diag_raise();
 			*is_bootstrap_leader = false;
 			break;
@@ -6710,6 +6800,8 @@ box_storage_init(void)
 
 	app_threads_start(cfg_geti("app_threads"));
 	gc_init(on_garbage_collection);
+	if (split_brain_repair() != 0)
+		diag_raise();
 	engine_init();
 	schema_init();
 	journal_on_cascading_rollback = box_on_journal_cascading_rollback;

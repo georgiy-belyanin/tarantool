@@ -59,6 +59,7 @@
 #include "txn_limbo.h"
 #include "journal.h"
 #include "raft.h"
+#include "split_brain.h"
 #include "small/static.h"
 #include "tt_static.h"
 #include "memory.h"
@@ -1652,8 +1653,39 @@ applier_process_heartbeat(struct applier *applier, struct applier_tx_row *txr)
 	return 0;
 }
 
+/** Remember up to which point the history is the same as the master's one. */
+static void
+applier_save_split_brain(struct applier *applier,
+			 const struct applier_tx_row *txr)
+{
+	applier->split_brain_row.id = txr->row.replica_id;
+	applier->split_brain_row.lsn = txr->row.lsn;
+	applier->is_split_brain_by_promote =
+		iproto_type_is_promote_request(txr->row.type);
+	if (txr->row.type != IPROTO_RAFT_PROMOTE)
+		return;
+	/*
+	 * The master has all rows of the previous queue owner up to the
+	 * PROMOTE's LSN. The later ones may be NOPs there, so they are not
+	 * common.
+	 */
+	const struct synchro_request *req = &txr->req.synchro;
+	if (req->queue_owner_id != REPLICA_ID_NIL &&
+	    req->queue_owner_id != txr->row.replica_id)
+		vclock_reset(&applier->master_vclock, req->queue_owner_id,
+			     req->promote.lsn);
+}
+
+bool
+applier_is_split_brain(struct applier *applier)
+{
+	struct error *e = diag_last_error(&applier->diag);
+	return applier->state == APPLIER_STOPPED && e != NULL &&
+	       box_error_code(e) == ER_SPLIT_BRAIN;
+}
+
 static int
-applier_apply_tx(struct applier *applier, struct stailq *rows)
+apply_tx(uint32_t sender_id, struct stailq *rows)
 {
 	/*
 	 * Initially we've been filtering out data if it came from
@@ -1727,10 +1759,10 @@ applier_apply_tx(struct applier *applier, struct stailq *rows)
 		 * each other.
 		 */
 		assert(first_row == last_row);
-		rc = apply_synchro_req(applier->instance_id, &txr->row,
+		rc = apply_synchro_req(sender_id, &txr->row,
 				       &txr->req.synchro);
 	} else {
-		rc = apply_plain_tx(applier->instance_id, rows);
+		rc = apply_plain_tx(sender_id, rows);
 	}
 	if (rc != 0)
 		goto finish;
@@ -1740,6 +1772,25 @@ applier_apply_tx(struct applier *applier, struct stailq *rows)
 finish:
 	latch_unlock(latch);
 	return rc;
+}
+
+static int
+applier_apply_tx(struct applier *applier, struct stailq *rows)
+{
+	struct applier_tx_row *txr = stailq_first_entry(rows,
+							struct applier_tx_row,
+							next);
+	struct xrow_header *last_row;
+	last_row = &stailq_last_entry(rows, struct applier_tx_row, next)->row;
+	if (vclock_get(&applier->master_vclock, last_row->replica_id) <
+	    last_row->lsn)
+		vclock_follow(&applier->master_vclock, last_row->replica_id,
+			      last_row->lsn);
+	if (apply_tx(applier->instance_id, rows) == 0)
+		return 0;
+	if (box_error_code(diag_last_error(diag_get())) == ER_SPLIT_BRAIN)
+		applier_save_split_brain(applier, txr);
+	return -1;
 }
 
 /**
@@ -2379,6 +2430,35 @@ applier_unwatch_ballot(struct applier *applier)
 	}
 }
 
+int
+applier_finish_repair(void)
+{
+	int64_t lsn = split_brain_last_lsn();
+	if (vclock_get(instance_vclock, instance_id) < lsn) {
+		struct applier_tx_row tx_row;
+		memset(&tx_row, 0, sizeof(tx_row));
+		struct xrow_header *row = &tx_row.row;
+		row->type = IPROTO_NOP;
+		row->replica_id = instance_id;
+		row->lsn = lsn;
+		row->tm = ev_now(loop());
+		tx_row.req.dml.type = IPROTO_NOP;
+		tx_row.req.dml.header = row;
+		struct stailq rows;
+		stailq_create(&rows);
+		stailq_add_tail(&rows, &tx_row.next);
+		if (apply_tx(instance_id, &rows) != 0 ||
+		    journal_sync(NULL) != 0)
+			return -1;
+	}
+	if (split_brain_is_pending()) {
+		if (split_brain_finish() != 0)
+			return -1;
+		box_check_waiting_for_own_rows();
+	}
+	return 0;
+}
+
 /**
  * Execute and process SUBSCRIBE request (follow updates from a master).
  */
@@ -2437,6 +2517,7 @@ applier_subscribe(struct applier *applier)
 		xrow_decode_subscribe_response_xc(&row, &rsp);
 		applier->instance_id = row.replica_id;
 		vclock_copy(&applier->remote_vclock_at_subscribe, &rsp.vclock);
+		vclock_copy(&applier->master_vclock, &rsp.vclock);
 		/*
 		 * If master didn't send us its replicaset UUID
 		 * assume that it has done all the checks.
@@ -2462,6 +2543,15 @@ applier_subscribe(struct applier *applier)
 			say_info("replicaset name mismatch allowed by "
 				 "'force_recovery'");
 		}
+		/*
+		 * The peer may still have the transactions dropped by the
+		 * repair of this instance. Don't get them back.
+		 */
+		if (split_brain_is_pending() &&
+		    !split_brain_is_resolved_in(&rsp.vclock))
+			tnt_raise(ClientError, ER_SPLIT_BRAIN,
+				  "the master doesn't have the history chosen "
+				  "by the repair of this instance");
 		say_info("subscribed");
 		say_info("remote vclock %s local vclock %s",
 			 vclock_to_string(&rsp.vclock),
@@ -2545,6 +2635,11 @@ applier_subscribe(struct applier *applier)
 		fiber_testcancel();
 		struct applier_msg *msg = applier_thread_msg_take(applier);
 		msg->f(&msg->base);
+		if (unlikely(split_brain_is_pending()) &&
+		    vclock_compare_ignore0(&applier->remote_vclock_at_subscribe,
+					   instance_vclock) <= 0 &&
+		    applier_finish_repair() != 0)
+			diag_raise();
 	}
 	unreachable();
 }
@@ -2694,6 +2789,12 @@ applier_f(va_list ap)
 				 * sooner or later.
 				 */
 				applier_next_state = APPLIER_DISCONNECTED;
+			} else if (e->errcode() == ER_SPLIT_BRAIN &&
+				   split_brain_is_pending() &&
+				   !split_brain_is_resolved_in(
+					&applier->remote_vclock_at_subscribe)) {
+				/* The master may get the history later. */
+				applier_next_state = APPLIER_LOADING;
 			} else {
 				/* Unrecoverable errors */
 				applier_next_state = APPLIER_STOPPED;
@@ -2723,6 +2824,16 @@ applier_f(va_list ap)
 			 * node1.
 			 */
 			applier_next_state = APPLIER_LOADING;
+			/*
+			 * But a repaired instance has nobody else to get the
+			 * leader's history from.
+			 */
+			if (split_brain_is_pending() &&
+			    !applier->ballot.is_ro &&
+			    split_brain_schedule_rebootstrap() == 0) {
+				applier_next_state = APPLIER_STOPPED;
+				try_reconnect = false;
+			}
 		} catch (FiberIsCancelled *e) {
 			if (!diag_is_empty(&applier->diag)) {
 				applier_disconnect(applier, APPLIER_STOPPED);
@@ -2830,6 +2941,7 @@ applier_new(const struct uri *uri)
 	rlist_create(&applier->on_state);
 	fiber_cond_create(&applier->resume_cond);
 	diag_create(&applier->diag);
+	vclock_create(&applier->master_vclock);
 
 	return applier;
 }

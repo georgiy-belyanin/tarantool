@@ -42,6 +42,7 @@
 #include "raft.h"
 #include "relay.h"
 #include "sio.h"
+#include "split_brain.h"
 #include "tweaks.h"
 #include "txn.h"
 
@@ -1457,6 +1458,9 @@ replicaset_reload_uris(void)
 bool
 replicaset_needs_rejoin(struct replica **master)
 {
+	/* The split-brain repair chooses whom to rebootstrap from itself. */
+	if (split_brain_is_pending())
+		return false;
 	struct replica *leader = NULL;
 	replicaset_foreach(replica) {
 		struct applier *applier = replica->applier;
@@ -1839,6 +1843,35 @@ replicaset_find_join_master(void)
 	default:
 		unreachable();
 	}
+}
+
+struct replica *
+replicaset_find_rebootstrap_master(void)
+{
+	replicaset_foreach(replica) {
+		if (replica->applier == NULL)
+			continue;
+		const struct ballot *ballot = &replica->applier->ballot;
+		if (ballot->is_booted && !ballot->is_ro &&
+		    split_brain_is_resolved_in(&ballot->vclock))
+			return replica;
+	}
+	return NULL;
+}
+
+void
+replica_on_split_brain_repaired(struct replica *replica,
+				const struct vclock *vclock)
+{
+	struct applier *applier = replica->applier;
+	if (applier == NULL || !applier_is_split_brain(applier) ||
+	    !fiber_is_dead(applier->fiber) ||
+	    vclock_compare_ignore0(vclock, instance_vclock) > 0)
+		return;
+	fiber_join(applier->fiber);
+	applier->fiber = NULL;
+	replica->applier_sync_state = APPLIER_DISCONNECTED;
+	applier_start(applier);
 }
 
 struct replica *

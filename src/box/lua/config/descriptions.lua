@@ -1294,7 +1294,11 @@ I['failover.replicasets.*.synchro_mode'] = format_text([[
     but some confirmed transactions may be lost. Before that the
     coordinator waits for the other instances for one more
     `failover.lease_interval`. If an instance still has them, it
-    can't follow the new leader and has to be rebootstrapped.
+    can't follow the new leader, so the coordinator calls
+    `box.ctl.resolve_split_brain()` on it. The instance exits and
+    on the next start moves the conflicting data to
+    `.split-brain-backup-*` directories. Something has to restart
+    the instance, for example, systemd.
 
     Before describe how the modes work, let's introduce some
     terms.

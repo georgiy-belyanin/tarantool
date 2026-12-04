@@ -226,6 +226,13 @@ box_is_orphan(void);
 bool
 box_is_waiting_for_own_rows(void);
 
+/**
+ * Make the instance read-only until it gets all of its lost transactions and
+ * the split-brain repair is finished, if any.
+ */
+void
+box_check_waiting_for_own_rows(void);
+
 /** Check if the instance is not registered in the replicaset. */
 bool
 box_is_anon(void);
@@ -571,6 +578,18 @@ box_iterator_position_unpack(const char *packed_pos,
  */
 int
 box_make_bootstrap_leader(bool graceful);
+
+/**
+ * Drop the transactions that the given leader doesn't have: cut the journal or,
+ * if it isn't possible, rebootstrap. The instance exits to do it on the next
+ * start. Fails if there is no split-brain with the leader.
+ *
+ * If a repair is already going on, continue it with the given leader. It must
+ * be writable. The UUID of this instance finishes the repair with the data the
+ * instance has, when no leader is left.
+ */
+int
+box_resolve_split_brain(const struct tt_uuid *leader_uuid);
 
 /**
  * Select data, satisfying filters (key and iterator), and dump it to port.

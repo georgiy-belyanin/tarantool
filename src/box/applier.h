@@ -195,6 +195,15 @@ struct applier {
 	struct diag diag;
 	/* Master's vclock at the time of SUBSCRIBE. */
 	struct vclock remote_vclock_at_subscribe;
+	/**
+	 * What the master is known to have. After a split-brain it is the last
+	 * point where this instance and the master had the same history.
+	 */
+	struct vclock master_vclock;
+	/** The master's row rejected because of a split-brain. */
+	struct vclock_c split_brain_row;
+	/** Whether the rejected row is a PROMOTE or DEMOTE. */
+	bool is_split_brain_by_promote;
 	/** A pointer to the thread handling this applier's data stream. */
 	struct applier_thread *applier_thread;
 	/**
@@ -283,6 +292,17 @@ applier_init(void);
 /** Free the applier subsystem. */
 void
 applier_free(void);
+
+/** Whether the applier is stopped by a split-brain with the master. */
+bool
+applier_is_split_brain(struct applier *applier);
+
+/**
+ * The repaired instance has the chosen history. Skip the LSNs used by the
+ * dropped transactions, because other peers may have seen them.
+ */
+int
+applier_finish_repair(void);
 
 /**
  * Start a client to a remote master using a background fiber.

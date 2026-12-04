@@ -279,6 +279,7 @@ set(box_sources
     execute.c
     sql_stmt_cache.c
     wal.c
+    split_brain.c
     call.c
     merger.c
     ibuf.c

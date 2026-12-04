@@ -540,6 +540,22 @@ replica_find_new_id(uint32_t *replica_id);
 struct replica *
 replicaset_find_join_master(void);
 
+/**
+ * Find a writable instance with the leader's history to finish the split-brain
+ * repair. Unlike replicaset_find_join_master() it never suggests to create a
+ * new replicaset.
+ */
+struct replica *
+replicaset_find_rebootstrap_master(void);
+
+/**
+ * Follow the replica again if its applier was stopped by a split-brain, but the
+ * replica doesn't have conflicting rows anymore.
+ */
+void
+replica_on_split_brain_repaired(struct replica *replica,
+				const struct vclock *vclock);
+
 struct replica *
 replicaset_first(void);
 

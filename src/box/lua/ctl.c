@@ -139,6 +139,20 @@ lbox_ctl_make_bootstrap_leader(struct lua_State *L)
 }
 
 static int
+lbox_ctl_resolve_split_brain(struct lua_State *L)
+{
+	const char *uuid_str = luaT_checkstring(L, 1);
+	struct tt_uuid uuid;
+	if (tt_uuid_from_string(uuid_str, &uuid) != 0) {
+		diag_set(IllegalParams, "Invalid UUID: %s", uuid_str);
+		return luaT_error(L);
+	}
+	if (box_resolve_split_brain(&uuid) != 0)
+		return luaT_error(L);
+	return 0;
+}
+
+static int
 lbox_ctl_is_recovery_finished(struct lua_State *L)
 {
 	struct memtx_engine *memtx;
@@ -245,6 +259,7 @@ static const struct luaL_Reg lbox_ctl_lib[] = {
 	{"clear_synchro_queue", lbox_ctl_promote},
 	{"demote", lbox_ctl_demote},
 	{"make_bootstrap_leader", lbox_ctl_make_bootstrap_leader},
+	{"resolve_split_brain", lbox_ctl_resolve_split_brain},
 	{"is_recovery_finished", lbox_ctl_is_recovery_finished},
 	{"set_on_shutdown_timeout", lbox_ctl_set_on_shutdown_timeout},
 	{"iproto_lockdown", lbox_ctl_set_iproto_lockdown},
